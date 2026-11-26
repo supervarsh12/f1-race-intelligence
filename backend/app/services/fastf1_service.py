@@ -8,14 +8,6 @@ import pandas as pd
 from fastf1.exceptions import DataNotLoadedError
 from dotenv import load_dotenv
 
-import os
-from pathlib import Path
-import fastf1
-
-CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "fastf1_cache"
-CACHE_DIR.mkdir(exist_ok=True)
-fastf1.Cache.enable_cache(str(CACHE_DIR))
-
 logger = logging.getLogger(__name__)
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 load_dotenv(REPOSITORY_ROOT / ".env")
@@ -238,5 +230,212 @@ def get_race_summary(year: int, round_number: int) -> dict[str, Any]:
         "pit_stops": pit_stops,
         "tyre_stints": tyre_stints,
         "weather": weather_records,
+        "warnings": warnings,
+    }
+
+
+def get_race_comparison(
+    year: int, round_number: int, driver1: str, driver2: str
+) -> dict[str, Any]:
+    driver1 = driver1.strip().upper()
+    driver2 = driver2.strip().upper()
+    if driver1 == driver2:
+        raise FastF1DataError("Choose two different drivers to compare.")
+
+    summary = get_race_summary(year, round_number)
+    laps = pd.DataFrame(summary["laps"])
+    required = {"Driver", "LapNumber", "LapTime"}
+    if not required.issubset(laps.columns):
+        raise FastF1DataError(
+            f"Lap timing data is incomplete for race round {round_number} in {year}."
+        )
+
+    results = pd.DataFrame(summary["results"])
+    available_drivers = set()
+    if "Abbreviation" in results.columns:
+        available_drivers = set(results["Abbreviation"].dropna().astype(str).str.upper())
+    for driver in (driver1, driver2):
+        if driver not in available_drivers:
+            raise RaceNotFoundError(
+                f"Driver {driver} was not found in race round {round_number} in {year}."
+            )
+
+    laps = laps.copy()
+    laps["Driver"] = laps["Driver"].astype(str).str.upper()
+    laps["LapNumber"] = pd.to_numeric(laps["LapNumber"], errors="coerce")
+    laps["LapTimeSeconds"] = pd.to_numeric(laps["LapTime"], errors="coerce")
+    valid_laps = laps.loc[
+        laps["LapNumber"].notna()
+        & laps["LapTimeSeconds"].notna()
+        & (laps["LapTimeSeconds"] > 0)
+    ].copy()
+    if valid_laps.empty:
+        raise FastF1DataError(
+            f"No valid lap times were available for race round {round_number} in {year}."
+        )
+
+    valid_laps["LapNumber"] = valid_laps["LapNumber"].astype(int)
+    valid_laps.sort_values(["Driver", "LapNumber"], inplace=True)
+    valid_laps["CumulativeTimeSeconds"] = valid_laps.groupby("Driver")[
+        "LapTimeSeconds"
+    ].cumsum()
+
+    if "Position" in valid_laps.columns:
+        valid_laps["Position"] = pd.to_numeric(valid_laps["Position"], errors="coerce")
+    has_timing_positions = (
+        "Position" in valid_laps.columns and valid_laps["Position"].notna().any()
+    )
+    position_source = "FastF1" if has_timing_positions else "cumulative_lap_times_estimate"
+
+    lap_numbers = sorted(
+        valid_laps.loc[valid_laps["Driver"].isin([driver1, driver2]), "LapNumber"]
+        .dropna()
+        .unique()
+        .astype(int)
+        .tolist()
+    )
+    lap_comparisons = []
+    previous_positions: dict[str, int | None] = {driver1: None, driver2: None}
+    used_estimated_position = False
+
+    for lap_number in lap_numbers:
+        race_state = valid_laps.loc[valid_laps["LapNumber"] <= lap_number]
+        latest_laps = race_state.groupby("Driver", sort=False).tail(1).copy()
+
+        ranked = latest_laps.sort_values(
+            ["LapNumber", "CumulativeTimeSeconds"],
+            ascending=[False, True],
+        )
+        estimated_positions = {
+            str(row["Driver"]): position
+            for position, (_, row) in enumerate(ranked.iterrows(), start=1)
+        }
+
+        current_lap: dict[str, dict[str, Any]] = {}
+        for driver in (driver1, driver2):
+            driver_laps = valid_laps.loc[
+                (valid_laps["Driver"] == driver)
+                & (valid_laps["LapNumber"] == lap_number)
+            ]
+            driver_lap = driver_laps.iloc[0] if not driver_laps.empty else None
+            latest = latest_laps.loc[latest_laps["Driver"] == driver]
+            latest = latest.iloc[0] if not latest.empty else None
+            actual_position = (
+                latest["Position"]
+                if latest is not None and "Position" in latest.index
+                else None
+            )
+            if actual_position is not None and pd.notna(actual_position):
+                position = int(actual_position)
+            else:
+                position = estimated_positions.get(driver)
+                if has_timing_positions and latest is not None:
+                    used_estimated_position = True
+            previous = previous_positions[driver]
+            current_lap[driver] = {
+                "lap_time_seconds": (
+                    _json_value(driver_lap["LapTimeSeconds"])
+                    if driver_lap is not None
+                    else None
+                ),
+                "position": position,
+                "position_change": (
+                    previous - position
+                    if previous is not None and position is not None
+                    else None
+                ),
+                "completed_laps": (
+                    int(latest["LapNumber"]) if latest is not None else 0
+                ),
+                "cumulative_time_seconds": (
+                    _json_value(latest["CumulativeTimeSeconds"])
+                    if latest is not None
+                    else None
+                ),
+            }
+            if position is not None:
+                previous_positions[driver] = position
+
+        if used_estimated_position:
+            position_source = "mixed"
+
+        driver1_time = current_lap[driver1]["cumulative_time_seconds"]
+        driver2_time = current_lap[driver2]["cumulative_time_seconds"]
+        gap = (
+            round(driver2_time - driver1_time, 3)
+            if driver1_time is not None and driver2_time is not None
+            else None
+        )
+        lap_comparisons.append(
+            {
+                "lap": lap_number,
+                "drivers": current_lap,
+                "gap_seconds_driver2_to_driver1": gap,
+            }
+        )
+
+    selected_laps = valid_laps.loc[valid_laps["Driver"].isin([driver1, driver2])]
+    average_pace = []
+    if "Stint" in selected_laps.columns:
+        valid_stints = selected_laps.dropna(subset=["Stint"])
+        for (driver, stint), stint_laps in valid_stints.groupby(
+            ["Driver", "Stint"], sort=True
+        ):
+            entry: dict[str, Any] = {
+                "driver": _json_value(driver),
+                "stint": _json_value(stint),
+                "average_lap_time_seconds": round(
+                    float(stint_laps["LapTimeSeconds"].mean()), 3
+                ),
+                "lap_count": int(len(stint_laps)),
+            }
+            if "Compound" in stint_laps.columns:
+                entry["compound"] = _json_value(_first_value(stint_laps, "Compound"))
+            average_pace.append(entry)
+
+    fastest_laps = {}
+    for driver in (driver1, driver2):
+        driver_laps = selected_laps.loc[selected_laps["Driver"] == driver]
+        if driver_laps.empty:
+            fastest_laps[driver] = None
+            continue
+        fastest = driver_laps.loc[driver_laps["LapTimeSeconds"].idxmin()]
+        fastest_laps[driver] = {
+            "lap": int(fastest["LapNumber"]),
+            "lap_time_seconds": _json_value(fastest["LapTimeSeconds"]),
+        }
+
+    all_stints = summary["tyre_stints"]
+    all_pit_stops = summary["pit_stops"]
+    warnings = list(summary["warnings"])
+    if position_source != "FastF1":
+        warnings.append(
+            "Lap positions are estimated from completed laps and cumulative lap times."
+        )
+    if len(average_pace) == 0:
+        warnings.append("Average pace by tyre stint was unavailable.")
+    drivers_with_laps = set(selected_laps["Driver"])
+    for driver in (driver1, driver2):
+        if driver not in drivers_with_laps:
+            warnings.append(f"No lap timing data was available for driver {driver}.")
+    if any(fastest_laps[driver] is None for driver in (driver1, driver2)):
+        warnings.append("A fastest lap was unavailable for one or both drivers.")
+
+    return {
+        "year": year,
+        "round": round_number,
+        "race": summary["race"],
+        "driver1": driver1,
+        "driver2": driver2,
+        "position_source": position_source,
+        "lap_by_lap": lap_comparisons,
+        "tyre_stints": [
+            stint for stint in all_stints if stint["driver"] in (driver1, driver2)
+        ],
+        "pit_stops": [
+            stop for stop in all_pit_stops if stop["driver"] in (driver1, driver2)
+        ],
+        "average_pace_per_stint": average_pace,
+        "fastest_laps": fastest_laps,
         "warnings": warnings,
     }

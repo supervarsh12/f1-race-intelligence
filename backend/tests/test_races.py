@@ -2,6 +2,7 @@ from datetime import timedelta
 from threading import BoundedSemaphore
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 from fastf1.exceptions import DataNotLoadedError
 
@@ -273,3 +274,113 @@ def test_excess_loads_are_rejected(monkeypatch) -> None:
         load_slots.release()
 
     assert response.status_code == 503
+
+
+def test_driver_comparison_returns_laps_and_derived_metrics(monkeypatch) -> None:
+    summary = {
+        "year": 2023,
+        "round": 1,
+        "race": "Bahrain Grand Prix",
+        "results": [{"Abbreviation": "VER"}, {"Abbreviation": "ALO"}],
+        "laps": [
+            {
+                "Driver": "VER",
+                "LapNumber": 1,
+                "LapTime": 90.0,
+                "Position": None,
+                "Stint": 1,
+                "Compound": "SOFT",
+            },
+            {
+                "Driver": "VER",
+                "LapNumber": 2,
+                "LapTime": 95.0,
+                "Position": None,
+                "Stint": 2,
+                "Compound": "MEDIUM",
+            },
+            {
+                "Driver": "ALO",
+                "LapNumber": 1,
+                "LapTime": 92.0,
+                "Position": None,
+                "Stint": 1,
+                "Compound": "SOFT",
+            },
+            {
+                "Driver": "ALO",
+                "LapNumber": 2,
+                "LapTime": 91.0,
+                "Position": None,
+                "Stint": 1,
+                "Compound": "SOFT",
+            },
+        ],
+        "tyre_stints": [
+            {"driver": "VER", "stint": 1, "compound": "SOFT"},
+            {"driver": "VER", "stint": 2, "compound": "MEDIUM"},
+            {"driver": "ALO", "stint": 1, "compound": "SOFT"},
+        ],
+        "pit_stops": [
+            {"driver": "VER", "lap": 1, "duration_seconds": 22.0},
+            {"driver": "ALO", "lap": 1, "duration_seconds": 23.0},
+        ],
+        "warnings": [],
+    }
+    monkeypatch.setattr(fastf1_service, "get_race_summary", lambda *_: summary)
+
+    response = client.get("/races/2023/1/compare?driver1=ver&driver2=ALO")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["driver1"] == "VER"
+    assert data["driver2"] == "ALO"
+    assert data["position_source"] == "cumulative_lap_times_estimate"
+    assert data["lap_by_lap"][0]["gap_seconds_driver2_to_driver1"] == 2.0
+    assert data["lap_by_lap"][1]["gap_seconds_driver2_to_driver1"] == -2.0
+    assert data["lap_by_lap"][1]["drivers"]["VER"]["position_change"] == -1
+    assert data["lap_by_lap"][1]["drivers"]["ALO"]["position_change"] == 1
+    assert data["tyre_stints"] == summary["tyre_stints"]
+    assert data["pit_stops"] == summary["pit_stops"]
+    assert data["average_pace_per_stint"][0]["average_lap_time_seconds"] == 91.5
+    assert any("estimated" in warning for warning in data["warnings"])
+    assert data["fastest_laps"] == {
+        "VER": {"lap": 1, "lap_time_seconds": 90.0},
+        "ALO": {"lap": 2, "lap_time_seconds": 91.0},
+    }
+
+
+def test_comparison_rejects_same_driver(monkeypatch) -> None:
+    monkeypatch.setattr(
+        races_router,
+        "get_race_comparison",
+        lambda *_: pytest.fail("comparison service should not be called"),
+    )
+
+    response = client.get("/races/2023/1/compare?driver1=VER&driver2=ver")
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Choose two different drivers to compare."}
+
+
+def test_comparison_reports_unavailable_driver(monkeypatch) -> None:
+    summary = {
+        "year": 2023,
+        "round": 1,
+        "race": "Bahrain Grand Prix",
+        "results": [{"Abbreviation": "VER"}],
+        "laps": [
+            {"Driver": "VER", "LapNumber": 1, "LapTime": 90.0, "Stint": 1}
+        ],
+        "tyre_stints": [],
+        "pit_stops": [],
+        "warnings": [],
+    }
+    monkeypatch.setattr(fastf1_service, "get_race_summary", lambda *_: summary)
+
+    response = client.get("/races/2023/1/compare?driver1=VER&driver2=ALO")
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "detail": "Driver ALO was not found in race round 1 in 2023."
+    }

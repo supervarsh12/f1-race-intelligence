@@ -5,11 +5,12 @@ from collections.abc import Callable
 from threading import BoundedSemaphore
 from typing import TypeVar
 
-from fastapi import APIRouter, HTTPException, Path
+from fastapi import APIRouter, HTTPException, Path, Query
 
 from app.services.fastf1_service import (
     FastF1DataError,
     RaceNotFoundError,
+    get_race_comparison,
     get_race_summary,
     list_races,
 )
@@ -68,3 +69,21 @@ async def get_races(year: int = Path(..., ge=2018, le=2100)):
 @router.get("/{year}/{round_number}/summary")
 async def get_race(year: int = Path(..., ge=2018, le=2100), round_number: int = Path(..., ge=1)):
     return await _run_loader(get_race_summary, year, round_number)
+
+
+@router.get("/{year}/{round_number}/compare")
+async def compare_race(
+    year: int = Path(..., ge=2018, le=2100),
+    round_number: int = Path(..., ge=1),
+    driver1: str = Query(..., min_length=2, max_length=3),
+    driver2: str = Query(..., min_length=2, max_length=3),
+):
+    if driver1.strip().upper() == driver2.strip().upper():
+        raise HTTPException(status_code=422, detail="Choose two different drivers to compare.")
+    return await _run_loader(
+        get_race_comparison,
+        year,
+        round_number,
+        driver1,
+        driver2,
+    )
