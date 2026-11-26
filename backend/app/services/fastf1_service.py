@@ -100,6 +100,41 @@ def _session_frame(session: Any, attribute: str) -> pd.DataFrame:
     return frame if isinstance(frame, pd.DataFrame) else pd.DataFrame()
 
 
+def _result_name(record: dict[str, Any]) -> str | None:
+    name = record.get("FullName")
+    if name is not None:
+        return str(name)
+    name_parts = [
+        value
+        for value in (record.get("FirstName"), record.get("LastName"))
+        if value
+    ]
+    return " ".join(name_parts) or None
+
+
+def _result_position(record: dict[str, Any]) -> int | float | None:
+    position = record.get("Position")
+    if position is None:
+        position = record.get("ClassifiedPosition")
+    if isinstance(position, str):
+        return int(position) if position.isdigit() else None
+    if isinstance(position, float) and position.is_integer():
+        return int(position)
+    return position
+
+
+def _result_time_seconds(record: dict[str, Any]) -> float | int | None:
+    value = record.get("Time")
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            return pd.to_timedelta(value).total_seconds()
+        except (TypeError, ValueError):
+            return None
+    return value
+
+
 def _tyre_stints(laps: pd.DataFrame) -> list[dict[str, Any]]:
     required = {"Driver", "Stint", "LapNumber"}
     if laps.empty or not required.issubset(laps.columns):
@@ -161,7 +196,12 @@ def _pit_stops(laps: pd.DataFrame) -> list[dict[str, Any]]:
 
 
 def _load_race_session(
-    year: int, round_number: int, *, laps: bool, weather: bool
+    year: int,
+    round_number: int,
+    *,
+    laps: bool,
+    weather: bool,
+    session_identifier: str = "R",
 ) -> tuple[pd.Series, Any]:
     schedule = _load_schedule(year)
     if "RoundNumber" not in schedule.columns:
@@ -173,7 +213,7 @@ def _load_race_session(
     event = matching_events.iloc[0]
 
     try:
-        session = fastf1.get_session(year, round_number, "R")
+        session = fastf1.get_session(year, round_number, session_identifier)
         session.load(
             laps=laps,
             telemetry=False,
@@ -204,32 +244,72 @@ def get_race_drivers(year: int, round_number: int) -> list[dict[str, Any]]:
 
     drivers = []
     for record in _records(results):
-        name = record.get("FullName")
-        if name is None:
-            name_parts = [
-                value
-                for value in (record.get("FirstName"), record.get("LastName"))
-                if value
-            ]
-            name = " ".join(name_parts) or None
-
-        position = record.get("Position")
-        if position is None:
-            classified_position = record.get("ClassifiedPosition")
-            if isinstance(classified_position, str) and classified_position.isdigit():
-                position = int(classified_position)
-        if isinstance(position, float) and position.is_integer():
-            position = int(position)
-
         drivers.append(
             {
                 "code": record.get("Abbreviation"),
-                "name": name,
+                "name": _result_name(record),
                 "team": record.get("TeamName"),
-                "position": position,
+                "position": _result_position(record),
             }
         )
     return drivers
+
+
+def get_race_results(year: int, round_number: int) -> list[dict[str, Any]]:
+    _, session = _load_race_session(
+        year,
+        round_number,
+        laps=False,
+        weather=False,
+    )
+    results = _session_frame(session, "results")
+    if results.empty:
+        raise FastF1DataError(
+            f"FastF1 race classification is unavailable for race round {round_number} "
+            f"in {year}; try again later."
+        )
+
+    return [
+        {
+            "position": _result_position(record),
+            "driver_code": record.get("Abbreviation"),
+            "name": _result_name(record),
+            "team": record.get("TeamName"),
+            "laps_completed": _result_position({"Position": record.get("Laps")}),
+            "total_time_seconds": _result_time_seconds(record),
+            "status": record.get("Status"),
+        }
+        for record in _records(results)
+    ]
+
+
+def get_race_qualifying(year: int, round_number: int) -> list[dict[str, Any]]:
+    _, session = _load_race_session(
+        year,
+        round_number,
+        laps=False,
+        weather=False,
+        session_identifier="Q",
+    )
+    results = _session_frame(session, "results")
+    if results.empty:
+        raise FastF1DataError(
+            f"FastF1 qualifying classification is unavailable for race round "
+            f"{round_number} in {year}; try again later."
+        )
+
+    return [
+        {
+            "position": _result_position(record),
+            "driver_code": record.get("Abbreviation"),
+            "name": _result_name(record),
+            "team": record.get("TeamName"),
+            "q1_time_seconds": _result_time_seconds({"Time": record.get("Q1")}),
+            "q2_time_seconds": _result_time_seconds({"Time": record.get("Q2")}),
+            "q3_time_seconds": _result_time_seconds({"Time": record.get("Q3")}),
+        }
+        for record in _records(results)
+    ]
 
 
 def get_race_summary(year: int, round_number: int) -> dict[str, Any]:

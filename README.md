@@ -22,6 +22,8 @@ If FastF1 cannot access timing data anonymously, copy `.env.example` to `.env` a
 - `GET /races/{year}` returns the season's scheduled races.
 - `GET /races/{year}/{round}/summary` returns drivers, laps, results, pit stops, tyre stints, weather, and warnings for a race. For example, `/races/2023/1/summary` loads the 2023 Bahrain Grand Prix.
 - `GET /races/{year}/{round}/drivers` returns each driver's code, name, team, and finishing position.
+- `GET /races/{year}/{round}/results` returns the full race classification, including finishing position, driver code, name, team, laps completed, total time in seconds when available, and status.
+- `GET /races/{year}/{round}/qualifying` returns the qualifying classification with driver position, code, name, team, and Q1/Q2/Q3 times in seconds when available.
 - `GET /races/{year}/{round}/compare?driver1=VER&driver2=ALO` returns lap-by-lap times and gaps, position changes, each driver's tyre stints and pit stops, average lap time by stint, and fastest laps. Gap is driver2's cumulative lap time minus driver1's; positive means driver2 is behind. Position change is previous position minus current position, so positive means places gained. If FastF1 does not provide lap positions, positions are estimated from completed laps and cumulative lap times and marked in `warnings`.
 - `GET /races/{year}/{round}/strategy` returns each driver's tyre stint breakdown, pit stop timing, and lap-by-lap pace with a three-lap rolling average.
 

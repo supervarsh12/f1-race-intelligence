@@ -603,3 +603,220 @@ def test_race_drivers_reports_unavailable_results(monkeypatch) -> None:
             "try again later."
         )
     }
+
+
+def test_race_results_returns_full_classification(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    results = pd.DataFrame(
+        [
+            {
+                "Position": 1.0,
+                "ClassifiedPosition": "1",
+                "Abbreviation": "VER",
+                "FullName": "Max Verstappen",
+                "TeamName": "Red Bull Racing",
+                "Laps": 57,
+                "Time": timedelta(hours=1, minutes=30, seconds=15),
+                "Status": "Finished",
+            },
+            {
+                "Position": None,
+                "ClassifiedPosition": "R",
+                "Abbreviation": "ALO",
+                "FirstName": "Fernando",
+                "LastName": "Alonso",
+                "TeamName": "Aston Martin",
+                "Laps": 42,
+                "Time": pd.NaT,
+                "Status": "Retired",
+            },
+        ]
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.results = results
+
+        def load(self, **kwargs) -> None:
+            assert kwargs == {
+                "laps": False,
+                "telemetry": False,
+                "weather": False,
+                "messages": False,
+            }
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: FakeSession(),
+    )
+
+    response = client.get("/races/2023/1/results")
+
+    assert response.status_code == 200
+    assert response.json() == [
+        {
+            "position": 1,
+            "driver_code": "VER",
+            "name": "Max Verstappen",
+            "team": "Red Bull Racing",
+            "laps_completed": 57,
+            "total_time_seconds": 5415.0,
+            "status": "Finished",
+        },
+        {
+            "position": None,
+            "driver_code": "ALO",
+            "name": "Fernando Alonso",
+            "team": "Aston Martin",
+            "laps_completed": 42,
+            "total_time_seconds": None,
+            "status": "Retired",
+        },
+    ]
+
+
+def test_race_results_reports_unavailable_classification(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+
+    class IncompleteSession:
+        def load(self, **kwargs) -> None:
+            pass
+
+        @property
+        def results(self):
+            raise DataNotLoadedError("Race classification is unavailable")
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: IncompleteSession(),
+    )
+
+    response = client.get("/races/2023/1/results")
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "detail": (
+            "FastF1 race classification is unavailable for race round 1 in 2023; "
+            "try again later."
+        )
+    }
+
+
+def test_race_qualifying_returns_classification_and_session_times(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    results = pd.DataFrame(
+        [
+            {
+                "Position": 1.0,
+                "Abbreviation": "VER",
+                "FullName": "Max Verstappen",
+                "TeamName": "Red Bull Racing",
+                "Q1": timedelta(seconds=80, milliseconds=123),
+                "Q2": timedelta(seconds=79, milliseconds=500),
+                "Q3": timedelta(seconds=78, milliseconds=900),
+            },
+            {
+                "Position": 2.0,
+                "Abbreviation": "ALO",
+                "FullName": "Fernando Alonso",
+                "TeamName": "Aston Martin",
+                "Q1": timedelta(seconds=81),
+                "Q2": pd.NaT,
+                "Q3": pd.NaT,
+            },
+        ]
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.results = results
+
+        def load(self, **kwargs) -> None:
+            assert kwargs == {
+                "laps": False,
+                "telemetry": False,
+                "weather": False,
+                "messages": False,
+            }
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda year, round_number, identifier: (
+            FakeSession() if identifier == "Q" else pytest.fail("expected qualifying session")
+        ),
+    )
+
+    response = client.get("/races/2023/1/qualifying")
+
+    assert response.status_code == 200
+    assert response.json() == [
+        {
+            "position": 1,
+            "driver_code": "VER",
+            "name": "Max Verstappen",
+            "team": "Red Bull Racing",
+            "q1_time_seconds": 80.123,
+            "q2_time_seconds": 79.5,
+            "q3_time_seconds": 78.9,
+        },
+        {
+            "position": 2,
+            "driver_code": "ALO",
+            "name": "Fernando Alonso",
+            "team": "Aston Martin",
+            "q1_time_seconds": 81.0,
+            "q2_time_seconds": None,
+            "q3_time_seconds": None,
+        },
+    ]
+
+
+def test_race_qualifying_reports_unavailable_classification(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+
+    class IncompleteSession:
+        def load(self, **kwargs) -> None:
+            pass
+
+        @property
+        def results(self):
+            raise DataNotLoadedError("Qualifying classification is unavailable")
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: IncompleteSession(),
+    )
+
+    response = client.get("/races/2023/1/qualifying")
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "detail": (
+            "FastF1 qualifying classification is unavailable for race round "
+            "1 in 2023; try again later."
+        )
+    }
