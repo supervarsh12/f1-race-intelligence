@@ -6,9 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 from fastf1.exceptions import DataNotLoadedError
 
-from backend.app.main import app
-from backend.app.routers import races as races_router
-from backend.app.services import fastf1_service
+from app.main import app
+from app.routers import races as races_router
+from app.services import fastf1_service
 
 
 client = TestClient(app)
@@ -384,3 +384,126 @@ def test_comparison_reports_unavailable_driver(monkeypatch) -> None:
     assert response.json() == {
         "detail": "Driver ALO was not found in race round 1 in 2023."
     }
+
+
+def test_race_strategy_returns_stints_pit_timing_and_pace_trend(monkeypatch) -> None:
+    summary = {
+        "year": 2023,
+        "round": 1,
+        "race": "Bahrain Grand Prix",
+        "results": [{"Abbreviation": "VER"}, {"Abbreviation": "ALO"}],
+        "laps": [
+            {
+                "Driver": "VER",
+                "LapNumber": 1,
+                "LapTime": 90.0,
+                "Stint": 1,
+                "Compound": "SOFT",
+            },
+            {
+                "Driver": "VER",
+                "LapNumber": 2,
+                "LapTime": 92.0,
+                "Stint": 1,
+                "Compound": "SOFT",
+            },
+            {
+                "Driver": "VER",
+                "LapNumber": 3,
+                "LapTime": 94.0,
+                "Stint": 2,
+                "Compound": "MEDIUM",
+            },
+            {
+                "Driver": "ALO",
+                "LapNumber": 1,
+                "LapTime": 91.0,
+                "Stint": 1,
+                "Compound": "MEDIUM",
+            },
+        ],
+        "tyre_stints": [
+            {
+                "driver": "VER",
+                "stint": 1,
+                "compound": "SOFT",
+                "start_lap": 1,
+                "end_lap": 2,
+                "lap_count": 2,
+            },
+            {
+                "driver": "VER",
+                "stint": 2,
+                "compound": "MEDIUM",
+                "start_lap": 3,
+                "end_lap": 3,
+                "lap_count": 1,
+            },
+            {
+                "driver": "ALO",
+                "stint": 1,
+                "compound": "MEDIUM",
+                "start_lap": 1,
+                "end_lap": 1,
+                "lap_count": 1,
+            },
+        ],
+        "pit_stops": [
+            {"driver": "VER", "lap": 2, "duration_seconds": 22.5},
+        ],
+        "warnings": [],
+    }
+    monkeypatch.setattr(fastf1_service, "get_race_summary", lambda *_: summary)
+
+    response = client.get("/races/2023/1/strategy")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [entry["driver"] for entry in data["drivers"]] == ["VER", "ALO"]
+    verstappen = data["drivers"][0]
+    assert verstappen["tyre_stints"][0]["average_lap_time_seconds"] == 91.0
+    assert verstappen["tyre_stints"][0]["valid_lap_count"] == 2
+    assert verstappen["pit_stops"] == summary["pit_stops"]
+    assert verstappen["pace_trend"] == [
+        {
+            "lap": 1,
+            "lap_time_seconds": 90.0,
+            "rolling_average_3_laps_seconds": 90.0,
+        },
+        {
+            "lap": 2,
+            "lap_time_seconds": 92.0,
+            "rolling_average_3_laps_seconds": 91.0,
+        },
+        {
+            "lap": 3,
+            "lap_time_seconds": 94.0,
+            "rolling_average_3_laps_seconds": 92.0,
+        },
+    ]
+
+
+def test_race_strategy_warns_for_missing_stint_and_pit_data(monkeypatch) -> None:
+    summary = {
+        "year": 2023,
+        "round": 1,
+        "race": "Bahrain Grand Prix",
+        "results": [{"Abbreviation": "VER"}, {"Abbreviation": "ALO"}],
+        "laps": [
+            {"Driver": "VER", "LapNumber": 1, "LapTime": 90.0},
+        ],
+        "tyre_stints": [],
+        "pit_stops": [],
+        "warnings": [],
+    }
+    monkeypatch.setattr(fastf1_service, "get_race_summary", lambda *_: summary)
+
+    response = client.get("/races/2023/1/strategy")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["drivers"][0]["tyre_stints"] == []
+    assert data["drivers"][0]["pit_stops"] == []
+    assert data["drivers"][1]["pace_trend"] == []
+    assert any("Pit stop timing data was unavailable" in item for item in data["warnings"])
+    assert any("No lap timing data was available for driver ALO" in item for item in data["warnings"])

@@ -12,6 +12,7 @@ from app.services.fastf1_service import (
     RaceNotFoundError,
     get_race_comparison,
     get_race_summary,
+    get_race_strategy,
     list_races,
 )
 
@@ -87,3 +88,11 @@ async def compare_race(
         driver1,
         driver2,
     )
+
+
+@router.get("/{year}/{round_number}/strategy")
+async def race_strategy(
+    year: int = Path(..., ge=2018, le=2100),
+    round_number: int = Path(..., ge=1),
+):
+    return await _run_loader(get_race_strategy, year, round_number)

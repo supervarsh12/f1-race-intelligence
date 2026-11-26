@@ -439,3 +439,139 @@ def get_race_comparison(
         "fastest_laps": fastest_laps,
         "warnings": warnings,
     }
+
+
+def get_race_strategy(year: int, round_number: int) -> dict[str, Any]:
+    summary = get_race_summary(year, round_number)
+    laps = pd.DataFrame(summary["laps"])
+    if "Driver" not in laps.columns:
+        raise FastF1DataError(
+            f"Driver lap data is incomplete for race round {round_number} in {year}."
+        )
+
+    laps = laps.copy()
+    laps["Driver"] = laps["Driver"].astype(str).str.upper()
+    if "LapNumber" in laps.columns:
+        laps["LapNumber"] = pd.to_numeric(laps["LapNumber"], errors="coerce")
+    if "LapTime" in laps.columns:
+        laps["LapTimeSeconds"] = pd.to_numeric(laps["LapTime"], errors="coerce")
+    else:
+        laps["LapTimeSeconds"] = float("nan")
+
+    results = pd.DataFrame(summary["results"])
+    if "Abbreviation" in results.columns:
+        drivers = list(dict.fromkeys(
+            results["Abbreviation"].dropna().astype(str).str.upper().tolist()
+        ))
+    else:
+        drivers = []
+    if not drivers:
+        drivers = sorted(laps["Driver"].dropna().unique().tolist())
+
+    stints_by_driver: dict[str, list[dict[str, Any]]] = {}
+    for stint in summary.get("tyre_stints", []):
+        driver = str(stint.get("driver", "")).upper()
+        stint_entry = dict(stint)
+        stint_entry["driver"] = driver
+        stints_by_driver.setdefault(driver, []).append(stint_entry)
+
+    stops_by_driver: dict[str, list[dict[str, Any]]] = {}
+    for stop in summary.get("pit_stops", []):
+        driver = str(stop.get("driver", "")).upper()
+        stop_entry = dict(stop)
+        stop_entry["driver"] = driver
+        stops_by_driver.setdefault(driver, []).append(stop_entry)
+
+    warnings = list(summary["warnings"])
+    strategies = []
+    for driver in drivers:
+        driver_laps = laps.loc[laps["Driver"] == driver].copy()
+        driver_warnings = []
+
+        if driver_laps.empty:
+            driver_warnings.append(f"No lap timing data was available for driver {driver}.")
+
+        stints = stints_by_driver.get(driver, [])
+        if "Stint" in driver_laps.columns and not driver_laps.empty:
+            driver_laps["Stint"] = pd.to_numeric(
+                driver_laps["Stint"], errors="coerce"
+            )
+            for stint in stints:
+                matching_laps = driver_laps.loc[
+                    driver_laps["Stint"] == pd.to_numeric(
+                        stint["stint"], errors="coerce"
+                    )
+                ]
+                valid_times = matching_laps.loc[
+                    matching_laps["LapTimeSeconds"].notna()
+                    & (matching_laps["LapTimeSeconds"] > 0),
+                    "LapTimeSeconds",
+                ]
+                stint["average_lap_time_seconds"] = (
+                    round(float(valid_times.mean()), 3)
+                    if not valid_times.empty
+                    else None
+                )
+                stint["valid_lap_count"] = int(len(valid_times))
+        elif stints:
+            driver_warnings.append(
+                f"Tyre stint lap timing data was unavailable for driver {driver}."
+            )
+
+        pit_stops = stops_by_driver.get(driver, [])
+        if "PitInTime" not in laps.columns:
+            driver_warnings.append(
+                f"Pit stop timing data was unavailable for driver {driver}."
+            )
+
+        pace_trend = []
+        if "LapNumber" in driver_laps.columns:
+            driver_laps.sort_values("LapNumber", inplace=True)
+            valid_lap_numbers = driver_laps["LapNumber"].notna()
+            trend_laps = driver_laps.loc[valid_lap_numbers].copy()
+            rolling_average = trend_laps["LapTimeSeconds"].rolling(
+                window=3, min_periods=1
+            ).mean()
+            for (_, lap), average in zip(trend_laps.iterrows(), rolling_average):
+                lap_time = lap["LapTimeSeconds"]
+                pace_trend.append(
+                    {
+                        "lap": int(lap["LapNumber"]),
+                        "lap_time_seconds": (
+                            round(float(lap_time), 3)
+                            if pd.notna(lap_time) and lap_time > 0
+                            else None
+                        ),
+                        "rolling_average_3_laps_seconds": (
+                            round(float(average), 3)
+                            if pd.notna(average)
+                            else None
+                        ),
+                    }
+                )
+        else:
+            driver_warnings.append(
+                f"Lap numbers were unavailable for the pace trend of driver {driver}."
+            )
+
+        if not stints:
+            driver_warnings.append(f"No tyre stint data was available for driver {driver}.")
+
+        warnings.extend(driver_warnings)
+        strategies.append(
+            {
+                "driver": driver,
+                "tyre_stints": stints,
+                "pit_stops": pit_stops,
+                "pace_trend": pace_trend,
+                "warnings": driver_warnings,
+            }
+        )
+
+    return {
+        "year": year,
+        "round": round_number,
+        "race": summary["race"],
+        "drivers": strategies,
+        "warnings": list(dict.fromkeys(warnings)),
+    }
