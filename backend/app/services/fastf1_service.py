@@ -456,6 +456,159 @@ def get_race_tyres(year: int, round_number: int) -> dict[str, Any]:
     }
 
 
+def get_race_overtakes(year: int, round_number: int) -> dict[str, Any]:
+    event, session = _load_race_session(
+        year,
+        round_number,
+        laps=True,
+        weather=False,
+    )
+    laps = _session_frame(session, "laps")
+    results = _records(_session_frame(session, "results"))
+    warnings = []
+    required = {"Driver", "LapNumber"}
+    if laps.empty or not required.issubset(laps.columns):
+        return {
+            "year": year,
+            "round": round_number,
+            "race": _json_value(event.get("EventName")),
+            "position_source": "unavailable",
+            "overtakes": [],
+            "warnings": ["Lap and position data is unavailable for this race."],
+        }
+
+    laps = laps.loc[laps["Driver"].notna()].copy()
+    laps["Driver"] = laps["Driver"].astype(str).str.upper()
+    laps["LapNumber"] = pd.to_numeric(laps["LapNumber"], errors="coerce")
+    laps = laps.loc[laps["LapNumber"].notna()].copy()
+    if laps.empty:
+        warnings.append("Valid lap numbers were unavailable; no position changes were derived.")
+        return {
+            "year": year,
+            "round": round_number,
+            "race": _json_value(event.get("EventName")),
+            "position_source": "unavailable",
+            "overtakes": [],
+            "warnings": warnings,
+        }
+    laps.sort_values(["Driver", "LapNumber"], inplace=True)
+
+    if "Position" in laps.columns:
+        laps["Position"] = pd.to_numeric(laps["Position"], errors="coerce")
+    has_timing_positions = (
+        "Position" in laps.columns and laps["Position"].notna().any()
+    )
+    has_lap_times = "LapTime" in laps.columns
+    if has_lap_times:
+        laps["LapTimeSeconds"] = pd.to_numeric(laps["LapTime"], errors="coerce")
+        timed_laps = laps.loc[
+            laps["LapTimeSeconds"].notna() & (laps["LapTimeSeconds"] > 0)
+        ].copy()
+        timed_laps.sort_values(["Driver", "LapNumber"], inplace=True)
+        timed_laps["CumulativeTimeSeconds"] = timed_laps.groupby("Driver")[
+            "LapTimeSeconds"
+        ].cumsum()
+    else:
+        timed_laps = pd.DataFrame()
+
+    if not has_timing_positions and timed_laps.empty:
+        return {
+            "year": year,
+            "round": round_number,
+            "race": _json_value(event.get("EventName")),
+            "position_source": "unavailable",
+            "overtakes": [],
+            "warnings": [
+                "Lap times and timing positions were unavailable; no position changes were derived."
+            ],
+        }
+
+    grid_positions = {}
+    for result in results:
+        driver = result.get("Abbreviation")
+        grid_position = _result_position({"Position": result.get("GridPosition")})
+        if driver and isinstance(grid_position, (int, float)) and grid_position > 0:
+            grid_positions[str(driver).upper()] = int(grid_position)
+
+    position_source = "FastF1" if has_timing_positions else "lap_time_estimate"
+    previous_positions: dict[str, int] = dict(grid_positions)
+    estimated_positions_used = False
+    missing_positions = False
+    overtakes = []
+
+    for lap_number in sorted(laps["LapNumber"].unique()):
+        race_state = laps.loc[laps["LapNumber"] <= lap_number]
+        latest_laps = race_state.groupby("Driver", sort=False).tail(1)
+        estimated_positions = {}
+        if not timed_laps.empty:
+            latest_timed_laps = timed_laps.loc[
+                timed_laps["LapNumber"] <= lap_number
+            ].groupby("Driver", sort=False).tail(1)
+            ranked_laps = latest_timed_laps.sort_values(
+                ["LapNumber", "CumulativeTimeSeconds"],
+                ascending=[False, True],
+            )
+            estimated_positions = {
+                str(row["Driver"]): position
+                for position, (_, row) in enumerate(ranked_laps.iterrows(), start=1)
+            }
+
+        for _, lap in latest_laps.iterrows():
+            driver = str(lap["Driver"])
+            actual_position = (
+                lap["Position"]
+                if "Position" in lap.index and pd.notna(lap["Position"])
+                else None
+            )
+            if actual_position is not None:
+                position = int(actual_position)
+            else:
+                position = estimated_positions.get(driver)
+                if position is not None and has_timing_positions:
+                    estimated_positions_used = True
+            if position is None:
+                missing_positions = True
+                continue
+
+            previous_position = previous_positions.get(driver)
+            if previous_position is not None and previous_position != position:
+                overtakes.append(
+                    {
+                        "lap": int(lap_number),
+                        "driver": driver,
+                        "from_position": previous_position,
+                        "to_position": position,
+                        "positions_gained": max(previous_position - position, 0),
+                        "positions_lost": max(position - previous_position, 0),
+                    }
+                )
+            previous_positions[driver] = position
+
+    if estimated_positions_used:
+        position_source = "mixed"
+    if position_source == "lap_time_estimate":
+        warnings.append(
+            "Positions were estimated from completed laps and cumulative lap times."
+        )
+    elif position_source == "mixed":
+        warnings.append(
+            "Some positions were estimated from completed laps and cumulative lap times."
+        )
+    if missing_positions:
+        warnings.append(
+            "Some lap positions were unavailable; those position changes were omitted."
+        )
+
+    return {
+        "year": year,
+        "round": round_number,
+        "race": _json_value(event.get("EventName")),
+        "position_source": position_source,
+        "overtakes": overtakes,
+        "warnings": warnings,
+    }
+
+
 def get_race_summary(year: int, round_number: int) -> dict[str, Any]:
     event, session = _load_race_session(
         year,

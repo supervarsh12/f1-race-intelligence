@@ -26,6 +26,7 @@ If FastF1 cannot access timing data anonymously, copy `.env.example` to `.env` a
 - `GET /races/{year}/{round}/qualifying` returns the qualifying classification with driver position, code, name, team, and Q1/Q2/Q3 times in seconds when available.
 - `GET /races/{year}/{round}/weather` returns session weather samples with timestamps, air and track temperatures in Celsius, humidity in percent, and rainfall when available. Missing weather or fields are reported in `warnings`.
 - `GET /races/{year}/{round}/tyres` returns per-driver tyre compound usage and stint lengths in laps; unavailable data is reported in `warnings`.
+- `GET /races/{year}/{round}/overtakes` returns lap-by-lap position changes with positions gained or lost. Estimated positions are marked in `warnings` when FastF1 does not provide timing positions.
 - `GET /races/{year}/{round}/compare?driver1=VER&driver2=ALO` returns lap-by-lap times and gaps, position changes, each driver's tyre stints and pit stops, average lap time by stint, and fastest laps. Gap is driver2's cumulative lap time minus driver1's; positive means driver2 is behind. Position change is previous position minus current position, so positive means places gained. If FastF1 does not provide lap positions, positions are estimated from completed laps and cumulative lap times and marked in `warnings`.
 - `GET /races/{year}/{round}/strategy` returns each driver's tyre stint breakdown, pit stop timing, and lap-by-lap pace with a three-lap rolling average.
 

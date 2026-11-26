@@ -1085,3 +1085,181 @@ def test_race_tyres_warns_when_tyre_fields_are_missing(monkeypatch) -> None:
     assert "Tyre compound data was unavailable for this race." in data["warnings"]
     assert "Tyre stint numbers were unavailable for this race." in data["warnings"]
     assert any("No tyre stint breakdown" in item for item in data["warnings"])
+
+
+def test_race_overtakes_reports_position_gains_and_losses(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    results = pd.DataFrame(
+        [
+            {"Abbreviation": "VER", "GridPosition": 2},
+            {"Abbreviation": "ALO", "GridPosition": 1},
+        ]
+    )
+    laps = pd.DataFrame(
+        [
+            {"Driver": "VER", "LapNumber": 1, "Position": 1},
+            {"Driver": "ALO", "LapNumber": 1, "Position": 2},
+            {"Driver": "VER", "LapNumber": 2, "Position": 2},
+            {"Driver": "ALO", "LapNumber": 2, "Position": 1},
+        ]
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.results = results
+            self.laps = laps
+
+        def load(self, **kwargs) -> None:
+            assert kwargs == {
+                "laps": True,
+                "telemetry": False,
+                "weather": False,
+                "messages": False,
+            }
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: FakeSession(),
+    )
+
+    response = client.get("/races/2023/1/overtakes")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["position_source"] == "FastF1"
+    assert data["overtakes"] == [
+        {
+            "lap": 1,
+            "driver": "ALO",
+            "from_position": 1,
+            "to_position": 2,
+            "positions_gained": 0,
+            "positions_lost": 1,
+        },
+        {
+            "lap": 1,
+            "driver": "VER",
+            "from_position": 2,
+            "to_position": 1,
+            "positions_gained": 1,
+            "positions_lost": 0,
+        },
+        {
+            "lap": 2,
+            "driver": "ALO",
+            "from_position": 2,
+            "to_position": 1,
+            "positions_gained": 1,
+            "positions_lost": 0,
+        },
+        {
+            "lap": 2,
+            "driver": "VER",
+            "from_position": 1,
+            "to_position": 2,
+            "positions_gained": 0,
+            "positions_lost": 1,
+        },
+    ]
+
+
+def test_race_overtakes_estimates_positions_when_needed(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    results = pd.DataFrame(
+        [
+            {"Abbreviation": "VER", "GridPosition": 1},
+            {"Abbreviation": "ALO", "GridPosition": 2},
+        ]
+    )
+    laps = pd.DataFrame(
+        [
+            {"Driver": "VER", "LapNumber": 1, "LapTime": timedelta(seconds=90)},
+            {"Driver": "ALO", "LapNumber": 1, "LapTime": timedelta(seconds=91)},
+            {"Driver": "VER", "LapNumber": 2, "LapTime": timedelta(seconds=93)},
+            {"Driver": "ALO", "LapNumber": 2, "LapTime": timedelta(seconds=90)},
+        ]
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.results = results
+            self.laps = laps
+
+        def load(self, **kwargs) -> None:
+            pass
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: FakeSession(),
+    )
+
+    response = client.get("/races/2023/1/overtakes")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["position_source"] == "lap_time_estimate"
+    assert data["overtakes"] == [
+        {
+            "lap": 2,
+            "driver": "ALO",
+            "from_position": 2,
+            "to_position": 1,
+            "positions_gained": 1,
+            "positions_lost": 0,
+        },
+        {
+            "lap": 2,
+            "driver": "VER",
+            "from_position": 1,
+            "to_position": 2,
+            "positions_gained": 0,
+            "positions_lost": 1,
+        },
+    ]
+    assert any("estimated" in warning for warning in data["warnings"])
+
+
+def test_race_overtakes_returns_warning_when_laps_are_missing(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+
+    class IncompleteSession:
+        results = pd.DataFrame()
+
+        def load(self, **kwargs) -> None:
+            pass
+
+        @property
+        def laps(self):
+            raise DataNotLoadedError("Lap data is unavailable")
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: IncompleteSession(),
+    )
+
+    response = client.get("/races/2023/1/overtakes")
+
+    assert response.status_code == 200
+    assert response.json()["position_source"] == "unavailable"
+    assert response.json()["overtakes"] == []
+    assert response.json()["warnings"] == [
+        "Lap and position data is unavailable for this race."
+    ]
