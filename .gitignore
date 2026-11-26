@@ -3,5 +3,6 @@
 __pycache__/
 .pytest_cache/
 .cache/
+fastf1_cache/
 *.py[cod]
 *.db

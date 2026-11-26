@@ -1,0 +1,275 @@
+from datetime import timedelta
+from threading import BoundedSemaphore
+
+import pandas as pd
+from fastapi.testclient import TestClient
+from fastf1.exceptions import DataNotLoadedError
+
+from backend.app.main import app
+from backend.app.routers import races as races_router
+from backend.app.services import fastf1_service
+
+
+client = TestClient(app)
+
+
+def test_list_races_returns_schedule(monkeypatch) -> None:
+    schedule = pd.DataFrame(
+        [
+            {
+                "RoundNumber": 1,
+                "EventName": "Bahrain Grand Prix",
+                "Location": "Sakhir",
+                "Country": "Bahrain",
+                "EventDate": pd.Timestamp("2023-03-05"),
+                "EventFormat": "conventional",
+            }
+        ]
+    )
+    monkeypatch.setattr(fastf1_service.fastf1, "get_event_schedule", lambda *args, **kwargs: schedule)
+
+    response = client.get("/races/2023")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "year": 2023,
+        "races": [
+            {
+                "round": 1,
+                "name": "Bahrain Grand Prix",
+                "location": "Sakhir",
+                "country": "Bahrain",
+                "date": "2023-03-05T00:00:00",
+                "format": "conventional",
+            }
+        ],
+    }
+
+
+def test_race_summary_includes_required_json_sections(monkeypatch) -> None:
+    schedule = pd.DataFrame(
+        [
+            {
+                "RoundNumber": 1,
+                "EventName": "Bahrain Grand Prix",
+                "Location": "Sakhir",
+                "Country": "Bahrain",
+                "EventDate": pd.Timestamp("2023-03-05"),
+            }
+        ]
+    )
+    laps = pd.DataFrame(
+        [
+            {
+                "Driver": "VER",
+                "LapNumber": 1,
+                "LapTime": timedelta(seconds=90),
+                "Stint": 1,
+                "Compound": "SOFT",
+                "TyreLife": 1,
+                "FreshTyre": True,
+                "PitInTime": timedelta(seconds=60),
+                "PitOutTime": pd.NaT,
+            },
+            {
+                "Driver": "VER",
+                "LapNumber": 2,
+                "LapTime": timedelta(seconds=91),
+                "Stint": 1,
+                "Compound": "SOFT",
+                "TyreLife": 2,
+                "FreshTyre": True,
+                "PitInTime": pd.NaT,
+                "PitOutTime": timedelta(seconds=65),
+            },
+        ]
+    )
+    results = pd.DataFrame(
+        [
+            {
+                "DriverNumber": "1",
+                "Abbreviation": "VER",
+                "FullName": "Max Verstappen",
+                "TeamName": "Red Bull Racing",
+                "Position": 1,
+            }
+        ]
+    )
+    weather = pd.DataFrame(
+        [{"Time": timedelta(seconds=0), "AirTemp": 28.0, "Rainfall": False}]
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.results = results
+            self.laps = laps
+            self.weather_data = weather
+
+        def load(self, **kwargs) -> None:
+            assert kwargs == {
+                "laps": True,
+                "telemetry": False,
+                "weather": True,
+                "messages": False,
+            }
+
+    monkeypatch.setattr(fastf1_service.fastf1, "get_event_schedule", lambda *args, **kwargs: schedule)
+    monkeypatch.setattr(fastf1_service.fastf1, "get_session", lambda *args: FakeSession())
+
+    response = client.get("/races/2023/1/summary")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert set(data) >= {
+        "drivers",
+        "laps",
+        "results",
+        "pit_stops",
+        "tyre_stints",
+        "weather",
+        "warnings",
+    }
+    assert data["drivers"][0]["Abbreviation"] == "VER"
+    assert data["laps"][0]["LapTime"] == 90.0
+    assert data["results"][0]["Position"] == 1
+    assert data["tyre_stints"][0]["lap_count"] == 2
+    assert data["weather"][0]["Rainfall"] is False
+    assert data["pit_stops"][0]["duration_seconds"] == 5.0
+
+
+def test_unknown_round_returns_clear_not_found_error(monkeypatch) -> None:
+    monkeypatch.setattr(
+        races_router,
+        "get_race_summary",
+        lambda *_: (_ for _ in ()).throw(
+            fastf1_service.RaceNotFoundError("Race round 99 was not found for 2023.")
+        ),
+    )
+
+    response = client.get("/races/2023/99/summary")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Race round 99 was not found for 2023."}
+
+
+def test_empty_season_returns_clear_not_found_error(monkeypatch) -> None:
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: pd.DataFrame(),
+    )
+
+    response = client.get("/races/2023")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "No races were found for 2023."}
+
+
+def test_missing_lap_data_returns_clear_gateway_error(monkeypatch) -> None:
+    schedule = pd.DataFrame(
+        [
+            {
+                "RoundNumber": 1,
+                "EventName": "Bahrain Grand Prix",
+                "Location": "Sakhir",
+                "Country": "Bahrain",
+                "EventDate": pd.Timestamp("2023-03-05"),
+            }
+        ]
+    )
+
+    class IncompleteSession:
+        results = pd.DataFrame()
+
+        def load(self, **kwargs) -> None:
+            pass
+
+        @property
+        def laps(self):
+            raise DataNotLoadedError("Lap data is unavailable")
+
+        @property
+        def weather_data(self):
+            raise DataNotLoadedError("Weather data is unavailable")
+
+    monkeypatch.setattr(fastf1_service.fastf1, "get_event_schedule", lambda *args, **kwargs: schedule)
+    monkeypatch.setattr(fastf1_service.fastf1, "get_session", lambda *args: IncompleteSession())
+
+    response = client.get("/races/2023/1/summary")
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "detail": (
+            "FastF1 lap data is unavailable for race round 1 in 2023; try again later."
+        )
+    }
+
+
+def test_missing_weather_is_returned_as_warning(monkeypatch) -> None:
+    schedule = pd.DataFrame(
+        [
+            {
+                "RoundNumber": 1,
+                "EventName": "Bahrain Grand Prix",
+                "Location": "Sakhir",
+                "Country": "Bahrain",
+                "EventDate": pd.Timestamp("2023-03-05"),
+            }
+        ]
+    )
+
+    class PartialSession:
+        results = pd.DataFrame([{"Abbreviation": "VER"}])
+        laps = pd.DataFrame(
+            [
+                {
+                    "Driver": "VER",
+                    "LapNumber": 1,
+                    "Stint": 1,
+                    "Compound": "SOFT",
+                    "PitInTime": pd.NaT,
+                }
+            ]
+        )
+
+        def load(self, **kwargs) -> None:
+            pass
+
+        @property
+        def weather_data(self):
+            raise DataNotLoadedError("Weather data is unavailable")
+
+    monkeypatch.setattr(fastf1_service.fastf1, "get_event_schedule", lambda *args, **kwargs: schedule)
+    monkeypatch.setattr(fastf1_service.fastf1, "get_session", lambda *args: PartialSession())
+
+    response = client.get("/races/2023/1/summary")
+
+    assert response.status_code == 200
+    assert response.json()["weather"] == []
+    assert any("weather data" in warning for warning in response.json()["warnings"])
+
+
+def test_slow_load_returns_gateway_timeout(monkeypatch) -> None:
+    import time
+
+    monkeypatch.setattr(races_router, "LOAD_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(races_router, "list_races", lambda _: time.sleep(0.1))
+
+    response = client.get("/races/2023")
+
+    assert response.status_code == 504
+    assert "exceeded 0.01 seconds" in response.json()["detail"]
+
+
+def test_excess_loads_are_rejected(monkeypatch) -> None:
+    load_slots = BoundedSemaphore(races_router.MAX_CONCURRENT_LOADS)
+    monkeypatch.setattr(races_router, "_LOAD_SLOTS", load_slots)
+    assert load_slots.acquire(blocking=False)
+    assert load_slots.acquire(blocking=False)
+    try:
+        response = client.get("/races/2023")
+    finally:
+        load_slots.release()
+        load_slots.release()
+
+    assert response.status_code == 503
