@@ -4,12 +4,13 @@ FastAPI backend for comparing completed Formula 1 races with FastF1 data. Race d
 
 ## Backend
 
-Install dependencies and run the API from the repository root in Windows PowerShell:
+Install dependencies and run the API from the `backend` directory in Windows PowerShell:
 
 ```powershell
-python -m pip install -r backend\requirements-dev.txt
-python -m uvicorn backend.app.main:app --reload
-python -m pytest backend\tests -q
+Set-Location backend
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
+.\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
 The first request for a race can take longer while FastF1 downloads and caches data. Loads time out with HTTP 504 after 120 seconds; at most two FastF1 loads run concurrently, and additional requests receive HTTP 503.
@@ -20,6 +21,7 @@ If FastF1 cannot access timing data anonymously, copy `.env.example` to `.env` a
 
 - `GET /races/{year}` returns the season's scheduled races.
 - `GET /races/{year}/{round}/summary` returns drivers, laps, results, pit stops, tyre stints, weather, and warnings for a race. For example, `/races/2023/1/summary` loads the 2023 Bahrain Grand Prix.
+- `GET /races/{year}/{round}/drivers` returns each driver's code, name, team, and finishing position.
 - `GET /races/{year}/{round}/compare?driver1=VER&driver2=ALO` returns lap-by-lap times and gaps, position changes, each driver's tyre stints and pit stops, average lap time by stint, and fastest laps. Gap is driver2's cumulative lap time minus driver1's; positive means driver2 is behind. Position change is previous position minus current position, so positive means places gained. If FastF1 does not provide lap positions, positions are estimated from completed laps and cumulative lap times and marked in `warnings`.
 - `GET /races/{year}/{round}/strategy` returns each driver's tyre stint breakdown, pit stop timing, and lap-by-lap pace with a three-lap rolling average.
 

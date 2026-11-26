@@ -507,3 +507,99 @@ def test_race_strategy_warns_for_missing_stint_and_pit_data(monkeypatch) -> None
     assert data["drivers"][1]["pace_trend"] == []
     assert any("Pit stop timing data was unavailable" in item for item in data["warnings"])
     assert any("No lap timing data was available for driver ALO" in item for item in data["warnings"])
+
+
+def test_race_drivers_returns_code_name_team_and_finish_position(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    results = pd.DataFrame(
+        [
+            {
+                "Abbreviation": "VER",
+                "FullName": "Max Verstappen",
+                "TeamName": "Red Bull Racing",
+                "Position": 1.0,
+            },
+            {
+                "Abbreviation": "ALO",
+                "FirstName": "Fernando",
+                "LastName": "Alonso",
+                "TeamName": "Aston Martin",
+                "Position": None,
+                "ClassifiedPosition": "R",
+            },
+        ]
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.results = results
+
+        def load(self, **kwargs) -> None:
+            assert kwargs == {
+                "laps": False,
+                "telemetry": False,
+                "weather": False,
+                "messages": False,
+            }
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: FakeSession(),
+    )
+
+    response = client.get("/races/2023/1/drivers")
+
+    assert response.status_code == 200
+    assert response.json() == [
+        {
+            "code": "VER",
+            "name": "Max Verstappen",
+            "team": "Red Bull Racing",
+            "position": 1,
+        },
+        {
+            "code": "ALO",
+            "name": "Fernando Alonso",
+            "team": "Aston Martin",
+            "position": None,
+        },
+    ]
+
+
+def test_race_drivers_reports_unavailable_results(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+
+    class IncompleteSession:
+        def load(self, **kwargs) -> None:
+            pass
+
+        @property
+        def results(self):
+            raise DataNotLoadedError("Driver results are unavailable")
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: IncompleteSession(),
+    )
+
+    response = client.get("/races/2023/1/drivers")
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "detail": (
+            "FastF1 driver results are unavailable for race round 1 in 2023; "
+            "try again later."
+        )
+    }

@@ -160,7 +160,9 @@ def _pit_stops(laps: pd.DataFrame) -> list[dict[str, Any]]:
     return stops
 
 
-def get_race_summary(year: int, round_number: int) -> dict[str, Any]:
+def _load_race_session(
+    year: int, round_number: int, *, laps: bool, weather: bool
+) -> tuple[pd.Series, Any]:
     schedule = _load_schedule(year)
     if "RoundNumber" not in schedule.columns:
         raise FastF1DataError(f"FastF1 returned an invalid schedule for {year}.")
@@ -172,12 +174,71 @@ def get_race_summary(year: int, round_number: int) -> dict[str, Any]:
 
     try:
         session = fastf1.get_session(year, round_number, "R")
-        session.load(laps=True, telemetry=False, weather=True, messages=False)
+        session.load(
+            laps=laps,
+            telemetry=False,
+            weather=weather,
+            messages=False,
+        )
     except Exception as exc:
         logger.exception("FastF1 could not load race round %s for %s", round_number, year)
         raise FastF1DataError(
             f"FastF1 could not load race round {round_number} for {year}; try again later."
         ) from exc
+    return event, session
+
+
+def get_race_drivers(year: int, round_number: int) -> list[dict[str, Any]]:
+    _, session = _load_race_session(
+        year,
+        round_number,
+        laps=False,
+        weather=False,
+    )
+    results = _session_frame(session, "results")
+    if results.empty:
+        raise FastF1DataError(
+            f"FastF1 driver results are unavailable for race round {round_number} "
+            f"in {year}; try again later."
+        )
+
+    drivers = []
+    for record in _records(results):
+        name = record.get("FullName")
+        if name is None:
+            name_parts = [
+                value
+                for value in (record.get("FirstName"), record.get("LastName"))
+                if value
+            ]
+            name = " ".join(name_parts) or None
+
+        position = record.get("Position")
+        if position is None:
+            classified_position = record.get("ClassifiedPosition")
+            if isinstance(classified_position, str) and classified_position.isdigit():
+                position = int(classified_position)
+        if isinstance(position, float) and position.is_integer():
+            position = int(position)
+
+        drivers.append(
+            {
+                "code": record.get("Abbreviation"),
+                "name": name,
+                "team": record.get("TeamName"),
+                "position": position,
+            }
+        )
+    return drivers
+
+
+def get_race_summary(year: int, round_number: int) -> dict[str, Any]:
+    event, session = _load_race_session(
+        year,
+        round_number,
+        laps=True,
+        weather=True,
+    )
 
     results = _session_frame(session, "results")
     laps = _session_frame(session, "laps")
