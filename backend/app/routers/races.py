@@ -16,6 +16,8 @@ from app.services.fastf1_service import (
     get_race_results,
     get_race_summary,
     get_race_strategy,
+    get_race_weather,
+    get_race_tyres,
     list_races,
 )
 
@@ -97,6 +99,22 @@ async def race_qualifying(
     round_number: int = Path(..., ge=1),
 ):
     return await _run_loader(get_race_qualifying, year, round_number)
+
+
+@router.get("/{year}/{round_number}/weather")
+async def race_weather(
+    year: int = Path(..., ge=2018, le=2100),
+    round_number: int = Path(..., ge=1),
+):
+    return await _run_loader(get_race_weather, year, round_number)
+
+
+@router.get("/{year}/{round_number}/tyres")
+async def race_tyres(
+    year: int = Path(..., ge=2018, le=2100),
+    round_number: int = Path(..., ge=1),
+):
+    return await _run_loader(get_race_tyres, year, round_number)
 
 
 @router.get("/{year}/{round_number}/compare")

@@ -820,3 +820,268 @@ def test_race_qualifying_reports_unavailable_classification(monkeypatch) -> None
             "1 in 2023; try again later."
         )
     }
+
+
+def test_race_weather_returns_available_session_fields(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    weather = pd.DataFrame(
+        [
+            {
+                "Time": timedelta(seconds=0),
+                "AirTemp": 25.4,
+                "TrackTemp": 31.2,
+                "Humidity": 45.0,
+                "Rainfall": False,
+            },
+            {
+                "Time": timedelta(seconds=60),
+                "AirTemp": 25.6,
+                "TrackTemp": 31.5,
+                "Humidity": 46.0,
+                "Rainfall": True,
+            },
+        ]
+    )
+
+    class FakeSession:
+        weather_data = weather
+
+        def load(self, **kwargs) -> None:
+            assert kwargs == {
+                "laps": False,
+                "telemetry": False,
+                "weather": True,
+                "messages": False,
+            }
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: FakeSession(),
+    )
+
+    response = client.get("/races/2023/1/weather")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["race"] == "Bahrain Grand Prix"
+    assert data["weather"] == [
+        {
+            "time_seconds": 0.0,
+            "air_temperature_c": 25.4,
+            "track_temperature_c": 31.2,
+            "humidity_percent": 45.0,
+            "rainfall": False,
+        },
+        {
+            "time_seconds": 60.0,
+            "air_temperature_c": 25.6,
+            "track_temperature_c": 31.5,
+            "humidity_percent": 46.0,
+            "rainfall": True,
+        },
+    ]
+    assert data["warnings"] == []
+
+
+def test_race_weather_reports_unavailable_data(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+
+    class IncompleteSession:
+        def load(self, **kwargs) -> None:
+            pass
+
+        @property
+        def weather_data(self):
+            raise DataNotLoadedError("Weather is unavailable")
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: IncompleteSession(),
+    )
+
+    response = client.get("/races/2023/1/weather")
+
+    assert response.status_code == 200
+    assert response.json()["weather"] == []
+    assert response.json()["warnings"] == [
+        "Weather data is unavailable for race round 1 in 2023."
+    ]
+
+
+def test_race_weather_marks_missing_fields_as_null(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    weather = pd.DataFrame(
+        [{"Time": timedelta(seconds=30), "AirTemp": 24.0, "TrackTemp": 30.0}]
+    )
+
+    class PartialSession:
+        weather_data = weather
+
+        def load(self, **kwargs) -> None:
+            pass
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: PartialSession(),
+    )
+
+    response = client.get("/races/2023/1/weather")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["weather"] == [
+        {
+            "time_seconds": 30.0,
+            "air_temperature_c": 24.0,
+            "track_temperature_c": 30.0,
+            "humidity_percent": None,
+            "rainfall": None,
+        }
+    ]
+    assert data["warnings"] == [
+        "Weather field Humidity was unavailable for this race.",
+        "Weather field Rainfall was unavailable for this race.",
+    ]
+
+
+def test_race_tyres_returns_compound_usage_and_stint_lengths(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    results = pd.DataFrame(
+        [{"Abbreviation": "VER"}, {"Abbreviation": "ALO"}]
+    )
+    laps = pd.DataFrame(
+        [
+            {
+                "Driver": "VER",
+                "LapNumber": 1,
+                "Stint": 1,
+                "Compound": "SOFT",
+                "TyreLife": 1,
+                "FreshTyre": True,
+            },
+            {
+                "Driver": "VER",
+                "LapNumber": 2,
+                "Stint": 1,
+                "Compound": "SOFT",
+                "TyreLife": 2,
+                "FreshTyre": True,
+            },
+            {
+                "Driver": "VER",
+                "LapNumber": 3,
+                "Stint": 2,
+                "Compound": "MEDIUM",
+                "TyreLife": 1,
+                "FreshTyre": True,
+            },
+            {
+                "Driver": "ALO",
+                "LapNumber": 1,
+                "Stint": 1,
+                "Compound": "HARD",
+                "TyreLife": 1,
+                "FreshTyre": True,
+            },
+        ]
+    )
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.results = results
+            self.laps = laps
+
+        def load(self, **kwargs) -> None:
+            assert kwargs == {
+                "laps": True,
+                "telemetry": False,
+                "weather": False,
+                "messages": False,
+            }
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: FakeSession(),
+    )
+
+    response = client.get("/races/2023/1/tyres")
+
+    assert response.status_code == 200
+    data = response.json()
+    verstappen = data["drivers"][0]
+    assert verstappen["driver"] == "VER"
+    usage_by_compound = {
+        entry["compound"]: entry for entry in verstappen["compound_usage"]
+    }
+    assert usage_by_compound["SOFT"] == {
+        "compound": "SOFT",
+        "lap_count": 2,
+        "stint_count": 1,
+    }
+    assert usage_by_compound["MEDIUM"] == {
+        "compound": "MEDIUM",
+        "lap_count": 1,
+        "stint_count": 1,
+    }
+    assert [stint["stint_length_laps"] for stint in verstappen["stints"]] == [2, 1]
+    assert data["drivers"][1]["compound_usage"][0]["compound"] == "HARD"
+    assert data["warnings"] == []
+
+
+def test_race_tyres_warns_when_tyre_fields_are_missing(monkeypatch) -> None:
+    schedule = pd.DataFrame([{"RoundNumber": 1, "EventName": "Bahrain Grand Prix"}])
+    results = pd.DataFrame([{"Abbreviation": "VER"}])
+    laps = pd.DataFrame([{"Driver": "VER", "LapNumber": 1, "LapTime": 90.0}])
+
+    class PartialSession:
+        def __init__(self) -> None:
+            self.results = results
+            self.laps = laps
+
+        def load(self, **kwargs) -> None:
+            pass
+
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_event_schedule",
+        lambda *args, **kwargs: schedule,
+    )
+    monkeypatch.setattr(
+        fastf1_service.fastf1,
+        "get_session",
+        lambda *args: PartialSession(),
+    )
+
+    response = client.get("/races/2023/1/tyres")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["drivers"][0]["compound_usage"] == []
+    assert data["drivers"][0]["stints"] == []
+    assert "Tyre compound data was unavailable for this race." in data["warnings"]
+    assert "Tyre stint numbers were unavailable for this race." in data["warnings"]
+    assert any("No tyre stint breakdown" in item for item in data["warnings"])

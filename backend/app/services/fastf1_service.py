@@ -312,6 +312,150 @@ def get_race_qualifying(year: int, round_number: int) -> list[dict[str, Any]]:
     ]
 
 
+def get_race_weather(year: int, round_number: int) -> dict[str, Any]:
+    event, session = _load_race_session(
+        year,
+        round_number,
+        laps=False,
+        weather=True,
+    )
+    weather = _session_frame(session, "weather_data")
+    fields = {
+        "time_seconds": "Time",
+        "air_temperature_c": "AirTemp",
+        "track_temperature_c": "TrackTemp",
+        "humidity_percent": "Humidity",
+        "rainfall": "Rainfall",
+    }
+
+    warnings = []
+    records = []
+    if weather.empty:
+        warnings.append(
+            f"Weather data is unavailable for race round {round_number} in {year}."
+        )
+    else:
+        missing_fields = [
+            source for source in fields.values() if source not in weather.columns
+        ]
+        warnings.extend(
+            f"Weather field {field} was unavailable for this race."
+            for field in missing_fields
+        )
+        for _, sample in weather.iterrows():
+            records.append(
+                {
+                    output: _json_value(sample.get(source))
+                    for output, source in fields.items()
+                }
+            )
+
+    return {
+        "year": year,
+        "round": round_number,
+        "race": _json_value(event.get("EventName")),
+        "weather": records,
+        "warnings": warnings,
+    }
+
+
+def get_race_tyres(year: int, round_number: int) -> dict[str, Any]:
+    event, session = _load_race_session(
+        year,
+        round_number,
+        laps=True,
+        weather=False,
+    )
+    results = _session_frame(session, "results")
+    laps = _session_frame(session, "laps")
+    warnings = []
+
+    driver_codes = []
+    if "Abbreviation" in results.columns:
+        driver_codes.extend(
+            results["Abbreviation"].dropna().astype(str).str.upper().tolist()
+        )
+    if "Driver" in laps.columns:
+        driver_codes.extend(laps["Driver"].dropna().astype(str).str.upper().tolist())
+    driver_codes = list(dict.fromkeys(code for code in driver_codes if code))
+
+    if laps.empty:
+        warnings.append(
+            f"Tyre and lap data is unavailable for race round {round_number} in {year}."
+        )
+    else:
+        for column, message in (
+            ("Driver", "Driver identifiers were unavailable in lap data."),
+            ("Compound", "Tyre compound data was unavailable for this race."),
+            ("Stint", "Tyre stint numbers were unavailable for this race."),
+            ("LapNumber", "Lap numbers were unavailable for stint lengths."),
+        ):
+            if column not in laps.columns:
+                warnings.append(message)
+
+    all_stints = _tyre_stints(laps)
+    drivers = []
+    for driver in driver_codes:
+        driver_laps = (
+            laps.loc[laps["Driver"].astype(str).str.upper() == driver]
+            if "Driver" in laps.columns
+            else pd.DataFrame()
+        )
+        compound_usage = []
+        if {"Driver", "Compound"}.issubset(driver_laps.columns):
+            valid_compounds = driver_laps.dropna(subset=["Compound"])
+            for compound, compound_laps in valid_compounds.groupby(
+                "Compound", sort=True
+            ):
+                compound_usage.append(
+                    {
+                        "compound": _json_value(compound),
+                        "lap_count": int(len(compound_laps)),
+                        "stint_count": (
+                            int(compound_laps["Stint"].nunique())
+                            if "Stint" in compound_laps.columns
+                            else None
+                        ),
+                    }
+                )
+
+        stints = []
+        for stint in all_stints:
+            if str(stint["driver"]).upper() != driver:
+                continue
+            stint_record = dict(stint)
+            stint_record["stint_length_laps"] = stint_record["lap_count"]
+            stints.append(stint_record)
+
+        driver_warnings = []
+        if driver_laps.empty:
+            driver_warnings.append(f"No lap data was available for driver {driver}.")
+        if not compound_usage:
+            driver_warnings.append(f"No tyre compound data was available for driver {driver}.")
+        if not stints:
+            driver_warnings.append(f"No tyre stint breakdown was available for driver {driver}.")
+        warnings.extend(driver_warnings)
+        drivers.append(
+            {
+                "driver": driver,
+                "compound_usage": compound_usage,
+                "stints": stints,
+                "warnings": driver_warnings,
+            }
+        )
+
+    if not driver_codes:
+        warnings.append("Driver identifiers were unavailable for this race.")
+
+    return {
+        "year": year,
+        "round": round_number,
+        "race": _json_value(event.get("EventName")),
+        "drivers": drivers,
+        "warnings": list(dict.fromkeys(warnings)),
+    }
+
+
 def get_race_summary(year: int, round_number: int) -> dict[str, Any]:
     event, session = _load_race_session(
         year,
